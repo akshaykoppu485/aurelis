@@ -6,6 +6,10 @@ import { MongoClient } from "mongodb";
 import { SignJWT, jwtVerify } from "jose";
 import { timingSafeEqual, createHash } from "node:crypto";
 const {
+  EMAIL_PROVIDER = "smtp",
+  BREVO_API_KEY,
+  BREVO_SENDER_EMAIL,
+  BREVO_SENDER_NAME = "AURELIS - The Residences",
   SMTP_USER,
   SMTP_PASS,
   BOOKING_TO,
@@ -28,13 +32,22 @@ if (
   throw Error(
     "Configure MongoDB, admin password (12+ characters) and JWT secret (32+ characters).",
   );
+if (!["smtp", "brevo"].includes(EMAIL_PROVIDER)) {
+  throw Error("EMAIL_PROVIDER must be smtp or brevo");
+}
+const emailConfigured = Boolean(BOOKING_TO && (
+  EMAIL_PROVIDER === "brevo"
+    ? BREVO_API_KEY && BREVO_SENDER_EMAIL
+    : SMTP_USER && SMTP_PASS
+));
+if (!emailConfigured) throw Error("Configure BOOKING_TO and credentials for the selected email provider");
 const client = new MongoClient(MONGODB_URI);
 await client.connect();
 const bookings = client.db("aurelis").collection("bookings");
 await bookings.createIndex({ reference: 1 }, { unique: true });
 const key = new TextEncoder().encode(JWT_SECRET),
   origin = FRONTEND_URL || "http://localhost:3000";
-const mail = nodemailer.createTransport({
+const mail = EMAIL_PROVIDER === "smtp" ? nodemailer.createTransport({
   host: "smtp.gmail.com",
   port: 465,
   secure: true,
@@ -42,7 +55,7 @@ const mail = nodemailer.createTransport({
   connectionTimeout: 10000,
   greetingTimeout: 10000,
   socketTimeout: 20000,
-});
+}) : null;
 const same = (a, b) =>
   timingSafeEqual(
     createHash("sha256").update(a).digest(),
@@ -83,6 +96,32 @@ async function authorized(request) {
   }
 }
 async function send(to, subject, text, replyTo, html) {
+  if (EMAIL_PROVIDER === "brevo") {
+    const response = await fetch("https://api.brevo.com/v3/smtp/email", {
+      method: "POST",
+      headers: {
+        "api-key": BREVO_API_KEY,
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
+      body: JSON.stringify({
+        sender: { name: BREVO_SENDER_NAME, email: BREVO_SENDER_EMAIL },
+        to: [{ email: to }],
+        subject,
+        textContent: text,
+        ...(html ? { htmlContent: html } : {}),
+        ...(replyTo ? { replyTo: { email: replyTo } } : {}),
+      }),
+      signal: AbortSignal.timeout(20000),
+    });
+    if (!response.ok) {
+      const details = await response.json().catch(() => ({}));
+      throw Error(`Brevo HTTP ${response.status}: ${details.code || "request failed"}`);
+    }
+    const result = await response.json();
+    if (!result.messageId) throw Error("Brevo did not return a message ID");
+    return;
+  }
   const info = await mail.sendMail({
     from: `"AURELIS - The Residences" <${SMTP_USER}>`,
     to,
@@ -111,7 +150,7 @@ const app = new Elysia()
       )
         return fail(set, 403, "Origin not allowed");
       if (limited("booking", 10)) return fail(set, 429, "Try again later");
-      if (!SMTP_USER || !SMTP_PASS || !BOOKING_TO)
+      if (!emailConfigured)
         return fail(set, 503, "Email not configured");
       if (
         !validDate(body.date) ||
@@ -289,3 +328,4 @@ async function notifyDecision(b) {
   return { ...b, decisionEmailSent: sent };
 }
 console.log(`AURELIS backend running on ${app.server.port}`);
+console.log(`Email provider: ${EMAIL_PROVIDER}`);
